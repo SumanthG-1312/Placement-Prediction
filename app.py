@@ -26,9 +26,7 @@ st.markdown(
     --surface: #FFFFFF;
     --surface-soft: #F0EBE1;
     --navy: #132238;
-    --navy-light: #243B55;
     --gold: #C59B43;
-    --gold-soft: #EFE5CE;
     --green: #1B4332;
     --green-bg: #EBF5EF;
     --burgundy: #7F1D1D;
@@ -56,7 +54,7 @@ h1, h2, h3, h4 {
     letter-spacing: -0.3px;
 }
 
-/* Masthead / Hero */
+/* Masthead */
 .masthead {
     background: linear-gradient(135deg, #132238 0%, #1C314F 100%);
     color: #F7F4EE;
@@ -65,8 +63,6 @@ h1, h2, h3, h4 {
     border-bottom: 4px solid var(--gold);
     box-shadow: 0 14px 35px rgba(19, 34, 56, 0.14);
     margin-bottom: 24px;
-    position: relative;
-    overflow: hidden;
 }
 
 .masthead-kicker {
@@ -106,7 +102,7 @@ h1, h2, h3, h4 {
     background: rgba(197, 155, 67, 0.12);
 }
 
-/* Classic Cards */
+/* Cards */
 .classic-card {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -188,7 +184,7 @@ h1, h2, h3, h4 {
     color: var(--navy);
 }
 
-/* Mascot Badge */
+/* Crest Box */
 .crest-box {
     background: var(--surface-soft);
     border: 1px solid var(--border);
@@ -304,51 +300,78 @@ h1, h2, h3, h4 {
 )
 
 
-# =============== MODEL LOADING ===============
+# =============== MODEL & SCALER LOADING ===============
 
 @st.cache_resource
-def load_model():
-    path = Path(__file__).parent / "model1.pkl"
-    with open(path, "rb") as f:
-        return pickle.load(f)
+def load_artifacts():
+    base = Path(__file__).parent
+    with open(base / "model1.pkl", "rb") as f:
+        loaded_model = pickle.load(f)
+
+    scaler_path = base / "scaler.pkl"
+    loaded_scaler = None
+    if scaler_path.exists():
+        with open(scaler_path, "rb") as f:
+            loaded_scaler = pickle.load(f)
+
+    return loaded_model, loaded_scaler
 
 
 try:
-    model = load_model()
+    model, scaler = load_artifacts()
 except Exception as e:
     st.error(f"Could not load `model1.pkl`: {e}")
     st.stop()
 
 
-# =============== FEATURE DETECTION ===============
+# =============== FEATURE DETECTION & SCALING MODE ===============
 
 def normalize(name):
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
-features = getattr(model, "feature_names_in_", None)
+is_pipeline = hasattr(model, "named_steps")
+raw_features = getattr(model, "feature_names_in_", None)
 
-if features is not None:
-    features = list(features)
+if raw_features is not None:
+    features = list(raw_features)
     lookup = {normalize(x): x for x in features}
     iq_col = next((lookup[x] for x in ["iq", "iqscore"] if x in lookup), None)
     cgpa_col = next((lookup[x] for x in ["cgpa", "gpa"] if x in lookup), None)
 else:
     count = getattr(model, "n_features_in_", None)
     if count == 2:
-        features = ["IQ", "CGPA"]
-        iq_col = "IQ"
+        # Matches standard [CGPA, IQ] training order for placement.csv
+        features = ["CGPA", "IQ"]
         cgpa_col = "CGPA"
+        iq_col = "IQ"
     else:
         features, iq_col, cgpa_col = [], None, None
 
 if iq_col is None or cgpa_col is None or len(features) != 2:
-    st.error("Unable to identify IQ and CGPA features from `model1.pkl`.")
+    st.error("Unable to identify CGPA and IQ features from `model1.pkl`.")
     st.write("Detected features:", features)
     st.stop()
 
+# Determine how inputs should be preprocessed
+if is_pipeline:
+    scaling_mode = "pipeline"
+elif scaler is not None:
+    scaling_mode = "external_scaler"
+elif raw_features is None:
+    # Fallback standardization for models trained on StandardScaled placement.csv
+    scaling_mode = "fallback_standard"
+else:
+    scaling_mode = "none"
 
-# =============== HELPERS ===============
+# Standard placement dataset stats used only when scaling_mode == "fallback_standard"
+FALLBACK_STATS = {
+    cgpa_col: (5.991, 1.1436),
+    iq_col: (123.58, 39.944),
+}
+
+
+# =============== PREDICTION HELPERS ===============
 
 def get_status(prediction):
     value = str(prediction).strip().lower()
@@ -360,16 +383,31 @@ def get_status(prediction):
 
 
 def build_input_df(iq_val, cgpa_val):
-    """Build DataFrame with exact column order expected by the trained model."""
     row = {iq_col: float(iq_val), cgpa_col: float(cgpa_val)}
     return pd.DataFrame([row])[features]
 
 
+def prepare_for_model(df):
+    ordered = df[features].copy()
+    if scaling_mode == "external_scaler":
+        return scaler.transform(ordered)
+    if scaling_mode == "fallback_standard":
+        scaled = pd.DataFrame(index=ordered.index)
+        for col in features:
+            mean, std = FALLBACK_STATS[col]
+            scaled[col] = (ordered[col].astype(float) - mean) / std
+        return scaled.to_numpy()
+    return ordered
+
+
+def predict_classes(df):
+    return model.predict(prepare_for_model(df))
+
+
 def get_placed_prob(df):
-    """Return probability of the 'placed' class if predict_proba is supported."""
     if not hasattr(model, "predict_proba"):
         return None
-    probs = model.predict_proba(df)
+    probs = model.predict_proba(prepare_for_model(df))
     classes = list(model.classes_)
     placed_idx = next(
         (i for i, c in enumerate(classes) if get_status(c) == "placed"),
@@ -378,16 +416,27 @@ def get_placed_prob(df):
     return probs[:, placed_idx]
 
 
+# =============== VISUALIZATIONS ===============
+
 def make_gauge(prob_pct):
     fig = go.Figure(
         go.Indicator(
             mode="gauge+number",
             value=prob_pct,
-            number={"suffix": "%", "font": {"family": "Playfair Display", "size": 42, "color": "#132238"}},
-            title={"text": "Placement Likelihood", "font": {"family": "Plus Jakarta Sans", "size": 14, "color": "#626B66"}},
+            number={
+                "suffix": "%",
+                "font": {"family": "Playfair Display", "size": 42, "color": "#132238"},
+            },
+            title={
+                "text": "Placement Likelihood",
+                "font": {"family": "Plus Jakarta Sans", "size": 14, "color": "#626B66"},
+            },
             gauge={
                 "axis": {"range": [0, 100], "tickwidth": 1, "tickcolor": "#DFD8C8"},
-                "bar": {"color": "#1B4332" if prob_pct >= 50 else "#7F1D1D", "thickness": 0.28},
+                "bar": {
+                    "color": "#1B4332" if prob_pct >= 50 else "#7F1D1D",
+                    "thickness": 0.28,
+                },
                 "bgcolor": "#F7F4EE",
                 "borderwidth": 1,
                 "bordercolor": "#DFD8C8",
@@ -414,8 +463,7 @@ def make_gauge(prob_pct):
 
 
 def make_decision_map(user_iq, user_cgpa):
-    """2D probability/decision contour map showing where the student stands."""
-    iq_range = np.linspace(40, 200, 45)
+    iq_range = np.linspace(40, 220, 45)
     cgpa_range = np.linspace(3.0, 10.0, 45)
     grid_iq, grid_cgpa = np.meshgrid(iq_range, cgpa_range)
 
@@ -429,7 +477,7 @@ def make_decision_map(user_iq, user_cgpa):
         z = (probs * 100).reshape(grid_iq.shape)
         colorbar_title = "Placed %"
     else:
-        preds = [100 if get_status(p) == "placed" else 0 for p in model.predict(grid_df)]
+        preds = [100 if get_status(p) == "placed" else 0 for p in predict_classes(grid_df)]
         z = np.array(preds).reshape(grid_iq.shape)
         colorbar_title = "Zone"
 
@@ -490,7 +538,7 @@ def make_decision_map(user_iq, user_cgpa):
 if "iq_val" not in st.session_state:
     st.session_state.iq_val = 115.0
 if "cgpa_val" not in st.session_state:
-    st.session_state.cgpa_val = 7.6
+    st.session_state.cgpa_val = 7.2
 
 
 def apply_preset(iq_v, cgpa_v):
@@ -532,25 +580,24 @@ with tab_single:
         st.markdown("### Chalo, Reality Check Karte Hain")
         st.caption("Adjust your metrics below or pick a classic campus persona to test.")
 
-        # Quick-Fill Presets
         p1, p2, p3 = st.columns(3)
         p1.button(
             "🏆 Sharma Ji's Beta",
             use_container_width=True,
             on_click=apply_preset,
-            args=(135, 9.2),
+            args=(135, 8.8),
         )
         p2.button(
             "⚖️ Borderline Survivor",
             use_container_width=True,
             on_click=apply_preset,
-            args=(105, 6.8),
+            args=(115, 6.0),
         )
         p3.button(
-            "🧠 Chaotic Genius",
+            "💀 Backbencher Mode",
             use_container_width=True,
             on_click=apply_preset,
-            args=(155, 5.4),
+            args=(105, 4.6),
         )
 
         st.write("")
@@ -617,7 +664,7 @@ with tab_single:
         input_df = build_input_df(iq, cgpa)
 
         try:
-            prediction = model.predict(input_df)[0]
+            prediction = predict_classes(input_df)[0]
             status = get_status(prediction)
             placed_prob = get_placed_prob(input_df)
             prob_pct = float(placed_prob[0] * 100) if placed_prob is not None else None
@@ -654,7 +701,6 @@ with tab_single:
             else:
                 st.info(f"Model Output: **{prediction}**")
 
-            # Visual Breakdown Row
             v1, v2 = st.columns([0.9, 1.3], gap="large")
             with v1:
                 if prob_pct is not None:
@@ -677,11 +723,10 @@ with tab_batch:
     st.markdown("### Poori Class Ka Postmortem")
     st.caption("Upload a CSV with your class records to forecast everyone at once.")
 
-    # Downloadable Sample Template
     sample_df = pd.DataFrame(
         {
+            cgpa_col: [8.4, 4.9, 9.1, 5.4, 7.2],
             iq_col: [120, 95, 140, 108, 130],
-            cgpa_col: [8.4, 5.9, 9.1, 6.7, 7.8],
         }
     )[features]
 
@@ -700,7 +745,6 @@ with tab_batch:
             st.markdown("#### Preview Uploaded Records")
             st.dataframe(data.head(10), use_container_width=True)
 
-            # Match columns flexibly if casing differs slightly
             col_map = {normalize(c): c for c in data.columns}
             resolved_cols = []
             missing = []
@@ -718,7 +762,7 @@ with tab_batch:
                 model_input = data[resolved_cols].copy()
                 model_input.columns = features
 
-                predictions = model.predict(model_input)
+                predictions = predict_classes(model_input)
                 result = data.copy()
                 result["Placement_Status"] = [
                     "Placed" if get_status(p) == "placed" else "Not Placed"
@@ -741,17 +785,24 @@ with tab_batch:
 
                 st.write("")
 
-                # Class Scatter Plot
+                iq_csv_col = resolved_cols[features.index(iq_col)]
+                cgpa_csv_col = resolved_cols[features.index(cgpa_col)]
+
                 fig_batch = go.Figure()
                 for label, color in [("Placed", "#1B4332"), ("Not Placed", "#7F1D1D")]:
                     subset = result[result["Placement_Status"] == label]
                     fig_batch.add_trace(
                         go.Scatter(
-                            x=subset[resolved_cols[features.index(iq_col)]],
-                            y=subset[resolved_cols[features.index(cgpa_col)]],
+                            x=subset[iq_csv_col],
+                            y=subset[cgpa_csv_col],
                             mode="markers",
                             name=label,
-                            marker=dict(size=11, color=color, opacity=0.85, line=dict(width=1, color="#FFFFFF")),
+                            marker=dict(
+                                size=11,
+                                color=color,
+                                opacity=0.85,
+                                line=dict(width=1, color="#FFFFFF"),
+                            ),
                         )
                     )
                 fig_batch.update_layout(
@@ -786,17 +837,21 @@ with tab_batch:
 
 with tab_about:
     st.markdown("### Algorithm Ke Peeche Ka Sach")
-    st.caption("Technical overview of `model1.pkl` and its limitations.")
+    st.caption("Technical overview of `model1.pkl` and its preprocessing mode.")
 
     c1, c2, c3 = st.columns(3)
     c1.metric("MODEL CLASS", type(model).__name__)
     c2.metric("INPUT FEATURES", len(features))
-    c3.metric(
-        "PROBABILITY SUPPORT",
-        "Yes" if hasattr(model, "predict_proba") else "No",
-    )
+    c3.metric("SCALING MODE", scaling_mode.replace("_", " ").title())
 
     st.write("")
+
+    if scaling_mode == "fallback_standard":
+        st.info(
+            "Fallback standardization is active because `model1.pkl` was saved without "
+            "a bundled `StandardScaler` or `scaler.pkl`. For exact training-set scaling, "
+            "save a scikit-learn `Pipeline` as `model1.pkl` or place `scaler.pkl` in the same folder."
+        )
 
     col_a, col_b = st.columns(2, gap="large")
     with col_a:
@@ -805,7 +860,7 @@ with tab_about:
         <div class="classic-card">
             <h4 style="margin-top:0;">Model Specification</h4>
             <p><b>File:</b> <code>model1.pkl</code></p>
-            <p><b>Expected Features:</b> <code>{", ".join(features)}</code></p>
+            <p><b>Feature Order:</b> <code>{", ".join(features)}</code></p>
             <p><b>Classes:</b> <code>{list(model.classes_) if hasattr(model, "classes_") else "Not exposed"}</code></p>
         </div>
         """,
@@ -817,7 +872,7 @@ with tab_about:
             """
         <div class="classic-card">
             <h4 style="margin-top:0;">Model Ki Aukaat (Reality Check)</h4>
-            <p>• Predictions rely strictly on <b>IQ</b> and <b>CGPA</b>.</p>
+            <p>• Predictions rely strictly on <b>CGPA</b> and <b>IQ</b>.</p>
             <p>• It cannot see your projects, internships, communication skills, or interview day luck.</p>
             <p>• Treat this as an entertaining statistical baseline—not career destiny.</p>
         </div>
